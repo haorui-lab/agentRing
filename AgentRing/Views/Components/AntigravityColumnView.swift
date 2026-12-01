@@ -27,15 +27,15 @@ struct AntigravityColumnView: View {
         refreshState.isRefreshingProvider(.antigravity)
     }
 
-    private var outerPercentage: Double {
+    private var primaryPercentage: Double? {
         if provider == .antigravity {
-            return antigravityUsageData.geminiPrimary?.percentage ?? antigravityUsageData.primary?.percentage ?? 0
+            return antigravityUsageData.geminiPrimary?.percentage ?? antigravityUsageData.primary?.percentage
         } else {
-            return antigravityUsageData.thirdPartyPrimary?.percentage ?? 0
+            return antigravityUsageData.thirdPartyPrimary?.percentage
         }
     }
 
-    private var innerPercentage: Double? {
+    private var secondaryPercentage: Double? {
         if provider == .antigravity {
             return antigravityUsageData.geminiSecondary?.percentage ?? antigravityUsageData.secondary?.percentage
         } else {
@@ -43,11 +43,27 @@ struct AntigravityColumnView: View {
         }
     }
 
+    /// 仅有周级额度时自动提升到外环（与 BluetoothPayload 一致）；无任何数据时保持 nil，禁止伪造 100% 满环。
+    private var outerPercentage: Double? {
+        primaryPercentage ?? secondaryPercentage
+    }
+
+    private var innerPercentage: Double? {
+        primaryPercentage != nil ? secondaryPercentage : nil
+    }
+
+    private var hasData: Bool {
+        outerPercentage != nil
+    }
+
     private var outerColor: Color {
+        guard let outer = outerPercentage else {
+            return .secondary.opacity(0.35)
+        }
         if provider == .antigravity {
-            return UsageColorScheme.antigravityPrimaryColorSwiftUI(outerPercentage)
+            return UsageColorScheme.antigravityPrimaryColorSwiftUI(outer)
         } else {
-            return UsageColorScheme.antigravityThirdPartyPrimaryColorSwiftUI(outerPercentage)
+            return UsageColorScheme.antigravityThirdPartyPrimaryColorSwiftUI(outer)
         }
     }
 
@@ -63,13 +79,13 @@ struct AntigravityColumnView: View {
         VStack(spacing: 15) {
             ZStack {
                 ActivityRingView(
-                    outerPercentage: outerPercentage,
+                    outerPercentage: outerPercentage ?? 0,
                     innerPercentage: innerPercentage,
                     outerColor: outerColor,
                     innerColor: innerColor,
                     isRefreshing: isRefreshing,
                     rotationAngle: rotationAngle,
-                    showRemainingMode: showRemainingMode,
+                    showRemainingMode: hasData ? showRemainingMode : false,
                     remainingModeAnimationTrigger: remainingModeAnimationTrigger,
                     animationType: animationType
                 )
@@ -88,14 +104,21 @@ struct AntigravityColumnView: View {
                 onAnimationHint?(animationType.name)
             }
 
-            limitRows(for: activeTypes) { type in
-                UnifiedLimitRow(
-                    type: type,
-                    antigravityData: antigravityUsageData,
-                    showRemainingMode: showRemainingMode
-                )
+            if activeTypes.isEmpty && !hasData {
+                Text(L.Error.noData)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 10)
+            } else {
+                limitRows(for: activeTypes) { type in
+                    UnifiedLimitRow(
+                        type: type,
+                        antigravityData: antigravityUsageData,
+                        showRemainingMode: showRemainingMode
+                    )
+                }
+                .padding(.horizontal, 10)
             }
-            .padding(.horizontal, 10)
         }
     }
 }

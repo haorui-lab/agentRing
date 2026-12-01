@@ -14,17 +14,36 @@ class AntigravityAPIService: UsageProvider {
 
     private let settings = UserSettings.shared
     private let session: URLSession
-    private var activeTasks: [URLSessionDataTask] = []
     private let taskLock = NSLock()
 
-    private let cloudEndpoint = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-    /// UA 版本必须 ≥ antigravity/2.5.2：服务端按 UA 版本下发配额分组，
-    /// 旧版本（≤2.5.1）只返回「Claude and GPT models」组，缺失「Gemini Models」组，
-    /// 导致 Gemini 圆环回退显示 3P 数据/100%。对齐官方 IDE 当前版本（如 2.24.0）。
-    /// 诊断 runner 等其他请求方一律引用此常量，禁止再写死第二份版本号。
-    static let requestUserAgent = "antigravity/2.24.0"
+    nonisolated static let dailyCloudBaseURL = "https://daily-cloudcode-pa.googleapis.com"
+    nonisolated static let prodCloudBaseURL = "https://cloudcode-pa.googleapis.com"
+    nonisolated static let quotaSummaryPath = "/v1internal:retrieveUserQuotaSummary"
+    nonisolated static let loadCodeAssistPath = "/v1internal:loadCodeAssist"
+    nonisolated static let fetchAvailableModelsPath = "/v1internal:fetchAvailableModels"
+    nonisolated static let retrieveUserQuotaPath = "/v1internal:retrieveUserQuota"
 
-    private let userAgent = requestUserAgent
+    private var activeFetchTask: Task<Void, Never>?
+
+    /// 完整 Antigravity Hub 客户端 UA（含 aidev_client / os_type / arch）：
+    /// 服务端按 UA 与 loadCodeAssist project 分发配额分组，旧裸版本号可能漏发「Gemini Models」组。
+    /// 诊断 runner 等其他请求方一律引用此常量，禁止再写死第二份版本号。
+    nonisolated static let requestUserAgent: String = {
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "amd64"
+        #endif
+        return "antigravity/hub/2.37.0 (aidev_client; os_type=darwin; arch=\(arch))"
+    }()
+
+    nonisolated private static let remoteLogger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "app.agentring.AgentRing",
+        category: "API"
+    )
+
+    nonisolated private static let projectCacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedProjectIDByAccount: [String: String] = [:]
 
     private static let credentialsCacheLock = NSLock()
     private static var credentialsCache: (available: Bool, checkedAt: Date)?
@@ -77,10 +96,10 @@ class AntigravityAPIService: UsageProvider {
 
     func cancelAllRequests() {
         taskLock.lock()
-        let tasks = activeTasks
-        activeTasks.removeAll()
+        let fetchTask = activeFetchTask
+        activeFetchTask = nil
         taskLock.unlock()
-        tasks.forEach { $0.cancel() }
+        fetchTask?.cancel()
     }
 
     /// 是否存在可用凭证。
@@ -112,6 +131,7 @@ class AntigravityAPIService: UsageProvider {
     }
 
     static func invalidateCredentialsCache() {
+        clearCachedProjectIDs()
         credentialsCacheLock.lock()
         credentialsCache = nil
         credentialsRefreshScheduled = false
@@ -122,6 +142,7 @@ class AntigravityAPIService: UsageProvider {
 
     /// 确认无可用凭证（探测失败 / 401）。更新缓存与 Published，不再二次调度刷新。
     static func markCredentialsUnavailable() {
+        clearCachedProjectIDs()
         credentialsCacheLock.lock()
         credentialsCache = (false, Date())
         credentialsRefreshScheduled = false
@@ -131,12 +152,41 @@ class AntigravityAPIService: UsageProvider {
 
     /// Quota 返回 401/403：本地 oauth 账号很可能与 Antigravity 活跃账号错位，隔离文件直到钥匙串同步。
     static func quarantineOAuthFileAfterUnauthorized() {
+        clearCachedProjectIDs()
         credentialsCacheLock.lock()
         oauthFileQuarantinedForAntigravity = true
         credentialsCacheLock.unlock()
         Logger.api.notice("Antigravity oauth 文件已隔离（Quota 未授权），需设置里「重新检查」从钥匙串同步")
         writeOAuthPathBreadcrumb("oauth_quarantined_after_unauthorized")
         markCredentialsUnavailable()
+    }
+
+    nonisolated static func clearCachedProjectIDs() {
+        projectCacheLock.lock()
+        cachedProjectIDByAccount.removeAll()
+        projectCacheLock.unlock()
+    }
+
+    nonisolated private static func projectCacheKey(for accountEmail: String?) -> String {
+        guard let raw = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return "__default__"
+        }
+        return raw
+    }
+
+    nonisolated private static func cachedProjectID(for accountEmail: String?) -> String? {
+        let key = projectCacheKey(for: accountEmail)
+        projectCacheLock.lock()
+        defer { projectCacheLock.unlock() }
+        return cachedProjectIDByAccount[key]
+    }
+
+    nonisolated private static func cacheProjectID(_ projectID: String, for accountEmail: String?) {
+        let key = projectCacheKey(for: accountEmail)
+        projectCacheLock.lock()
+        cachedProjectIDByAccount[key] = projectID
+        projectCacheLock.unlock()
     }
 
     private static func isOAuthFileQuarantined() -> Bool {
@@ -168,13 +218,17 @@ class AntigravityAPIService: UsageProvider {
     @discardableResult
     private static func refreshCredentialsCacheSync(allowInteractiveKeychain: Bool = false) -> Bool {
         // 后台刷新默认静默；仅 AuthSettings 等显式操作才允许可能弹窗的 CLI
-        let available = resolveAccessToken(allowInteractiveKeychain: allowInteractiveKeychain) != nil
+        var available = resolveAccessToken(allowInteractiveKeychain: allowInteractiveKeychain) != nil
         if !available && !allowInteractiveKeychain && !isOAuthFileQuarantined() && isOAuthFileReadTransientlyBlocked() {
             credentialsCacheLock.lock()
             let previous = credentialsCache?.available ?? false
             credentialsRefreshScheduled = false
             credentialsCacheLock.unlock()
             return previous
+        }
+        // 非沙盒环境下若本地 Antigravity 客户端正在运行，即使没有 oauth 文件也视为可用
+        if !available && !AntigravityLocalProbe.isRunningInAppSandbox && AntigravityLocalProbe.isRunning() {
+            available = true
         }
         let accountEmail = available ? readAccountEmailFromOAuthFile() : nil
         credentialsCacheLock.lock()
@@ -271,27 +325,159 @@ class AntigravityAPIService: UsageProvider {
 
         cancelAllRequests()
 
-        // 钥匙串读取可能阻塞，绝不在主线程跑
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            // 用量拉取是自动路径：宁可无凭证，也不弹钥匙串
-            guard let token = Self.resolveAccessToken(allowInteractiveKeychain: false) else {
-                if !Self.isOAuthFileQuarantined() && Self.isOAuthFileReadTransientlyBlocked() {
-                    Logger.api.warning("Antigravity oauth 文件临时读取失败（保留现有凭证状态）")
-                    DispatchQueue.main.async { completion(.failure(UsageError.networkError)) }
+        let session = self.session
+        let fetchTask = Task { @MainActor in
+            let result = await Self.runFetchPipelineOnMainActor(session: session)
+            completion(result)
+        }
+
+        taskLock.lock()
+        activeFetchTask = fetchTask
+        taskLock.unlock()
+    }
+
+    nonisolated private struct OffMainOAuthSnapshot: Sendable {
+        let token: String?
+        let accountEmail: String?
+        let transientlyBlocked: Bool
+    }
+
+    private static func readOAuthEmailHintOffMain() async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: readAccountEmailFromOAuthFile())
+            }
+        }
+    }
+
+    private static func resolveOAuthOffMain() async -> OffMainOAuthSnapshot {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let token = resolveAccessToken(allowInteractiveKeychain: false)
+                if let token {
+                    let email = readAccountEmailFromOAuthFile()
+                    continuation.resume(returning: OffMainOAuthSnapshot(
+                        token: token,
+                        accountEmail: email,
+                        transientlyBlocked: false
+                    ))
                     return
                 }
-                Self.markCredentialsUnavailable()
-                DispatchQueue.main.async { completion(.failure(UsageError.noCredentials)) }
-                return
+                let blocked = !isOAuthFileQuarantined() && isOAuthFileReadTransientlyBlocked()
+                continuation.resume(returning: OffMainOAuthSnapshot(
+                    token: nil,
+                    accountEmail: nil,
+                    transientlyBlocked: blocked
+                ))
             }
-            let accountEmail = Self.readAccountEmailFromOAuthFile()
-            Self.credentialsCacheLock.lock()
-            Self.credentialsCache = (true, Date())
-            Self.credentialsRefreshScheduled = false
-            Self.credentialsCacheLock.unlock()
-            Self.publishCredentialsPresence(true, accountEmail: accountEmail)
-            self.fetchCloudQuota(token: token, accountEmail: accountEmail, completion: completion)
+        }
+    }
+
+    private static func runDetachedCancellable<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let childTask = Task.detached(priority: .userInitiated) {
+            try await operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await childTask.value
+        } onCancel: {
+            childTask.cancel()
+        }
+    }
+
+    /// CodexBar 双层获取流水线：
+    /// 1. 优先尝试本机 Antigravity `language_server`（带账号匹配防串号；沙盒受限或未运行时静默跳过）
+    /// 2. 回退至云端 OAuth：`loadCodeAssist` 解析并缓存 `project` → `daily-cloudcode-pa` 摘要 →
+    ///    缺失分组由 `cloudcode-pa` 摘要按桶补全 → 仍缺时再走经 `retrieveUserQuota` 真值校验的 `fetchAvailableModels`
+    @MainActor
+    private static func runFetchPipelineOnMainActor(session: URLSession) async -> Result<AntigravityUsageData, Error> {
+        let oauthEmailHint = await readOAuthEmailHintOffMain()
+        if Task.isCancelled {
+            return .failure(URLError(.cancelled))
+        }
+
+        // Step 1: 本地 Antigravity language_server 优先
+        do {
+            let localResult = try await runDetachedCancellable {
+                try await AntigravityLocalProbe.fetch(
+                    expectedAccountEmail: oauthEmailHint,
+                    timeout: 4.0
+                )
+            }
+            if localResult.usageData.hasAnyQuota {
+                let resolvedEmail = localResult.usageData.accountEmail ?? oauthEmailHint
+                credentialsCacheLock.lock()
+                credentialsCache = (true, Date())
+                credentialsRefreshScheduled = false
+                credentialsCacheLock.unlock()
+                publishCredentialsPresence(true, accountEmail: resolvedEmail)
+                let groupNames = localResult.usageData.groups.map(\.displayName).joined(separator: ", ")
+                Logger.api.info("Antigravity 本地探测成功 source=\(localResult.sourceKind.rawValue, privacy: .public) process=\(localResult.processKind.rawValue, privacy: .public) groups=[\(groupNames, privacy: .public)]")
+                return .success(localResult.usageData)
+            }
+        } catch is CancellationError {
+            return .failure(URLError(.cancelled))
+        } catch {
+            Logger.api.debug("Antigravity 本地探测未命中，回退云端 OAuth: \(error.localizedDescription, privacy: .public)")
+        }
+
+        if Task.isCancelled {
+            return .failure(URLError(.cancelled))
+        }
+
+        // Step 2: 云端 OAuth（自动路径绝不弹钥匙串）
+        let oauth = await resolveOAuthOffMain()
+        if Task.isCancelled {
+            return .failure(URLError(.cancelled))
+        }
+
+        guard let token = oauth.token else {
+            if oauth.transientlyBlocked {
+                Logger.api.warning("Antigravity oauth 文件临时读取失败（保留现有凭证状态）")
+                return .failure(UsageError.networkError)
+            }
+            markCredentialsUnavailable()
+            return .failure(UsageError.noCredentials)
+        }
+
+        let accountEmail = oauth.accountEmail
+        credentialsCacheLock.lock()
+        credentialsCache = (true, Date())
+        credentialsRefreshScheduled = false
+        credentialsCacheLock.unlock()
+        publishCredentialsPresence(true, accountEmail: accountEmail)
+
+        do {
+            let usageData = try await runDetachedCancellable {
+                try await Self.fetchRemoteQuota(
+                    token: token,
+                    accountEmail: accountEmail,
+                    session: session
+                )
+            }
+            return .success(usageData)
+        } catch is CancellationError {
+            return .failure(URLError(.cancelled))
+        } catch let error as RemoteFetchError {
+            switch error {
+            case .unauthorized:
+                Logger.api.error("Antigravity 认证失效")
+                quarantineOAuthFileAfterUnauthorized()
+                return .failure(UsageError.unauthorized)
+            case .invalidURL:
+                return .failure(UsageError.invalidURL)
+            case .decodingError:
+                return .failure(UsageError.decodingError)
+            case .httpError(let statusCode):
+                return .failure(UsageError.httpError(statusCode: statusCode))
+            case .networkError:
+                return .failure(UsageError.networkError)
+            case .cancelled:
+                return .failure(URLError(.cancelled))
+            }
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -709,77 +895,334 @@ class AntigravityAPIService: UsageProvider {
         }
     }
 
-    // MARK: - Cloud API Fetch
+    // MARK: - Cloud API Fetch（CodexBar Remote OAuth 路线）
 
-    private func fetchCloudQuota(
-        token: String,
-        accountEmail: String?,
-        completion: @escaping (Result<AntigravityUsageData, Error>) -> Void
-    ) {
-        guard let url = URL(string: cloudEndpoint) else {
-            DispatchQueue.main.async { completion(.failure(UsageError.invalidURL)) }
-            return
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.httpBody = "{}".data(using: .utf8)
-
-        var task: URLSessionDataTask!
-        task = session.dataTask(with: request) { [weak self] data, response, error in
-            defer {
-                if let task {
-                    self?.removeActiveTask(task)
-                }
-            }
-
-            if let error {
-                DispatchQueue.main.async { completion(.failure(error)) }
-                return
-            }
-
-            guard let http = response as? HTTPURLResponse else {
-                DispatchQueue.main.async { completion(.failure(UsageError.networkError)) }
-                return
-            }
-
-            if http.statusCode == 401 || http.statusCode == 403 {
-                Logger.api.error("Antigravity 认证失效 (\(http.statusCode))")
-                // 403 常见于 oauth 文件账号无配额；隔离文件，避免自动路径反复用错账号
-                Self.quarantineOAuthFileAfterUnauthorized()
-                DispatchQueue.main.async { completion(.failure(UsageError.unauthorized)) }
-                return
-            }
-
-            guard (200...299).contains(http.statusCode), let data, !data.isEmpty else {
-                DispatchQueue.main.async { completion(.failure(UsageError.httpError(statusCode: http.statusCode))) }
-                return
-            }
-
-            do {
-                let response = try JSONDecoder().decode(AntigravityQuotaResponse.self, from: data)
-                // 把解析到的 Google 账号打在用量上，切换后才能区分「这是谁的圆环」
-                let usageData = response.toUsageData(accountEmail: accountEmail)
-                DispatchQueue.main.async { completion(.success(usageData)) }
-            } catch {
-                Logger.api.error("Antigravity 配额数据解析失败: \(error.localizedDescription)")
-                DispatchQueue.main.async { completion(.failure(UsageError.decodingError)) }
-            }
-        }
-
-        taskLock.lock()
-        activeTasks.append(task)
-        taskLock.unlock()
-        task.resume()
+    nonisolated enum RemoteFetchError: Error, Sendable {
+        case invalidURL
+        case unauthorized
+        case networkError
+        case decodingError
+        case httpError(Int)
+        case cancelled
     }
 
-    private func removeActiveTask(_ task: URLSessionDataTask) {
-        taskLock.lock()
-        activeTasks.removeAll { $0 === task }
-        taskLock.unlock()
+    nonisolated struct CodeAssistLookupResult: Sendable {
+        let projectID: String?
+        let tierDisplayName: String?
+        let endpointUsed: String
+        let httpStatusCode: Int?
+        let responseTimeMs: Double
+        let rejectsClientForConsumerTier: Bool
+        let errorDescription: String?
+    }
+
+    nonisolated private static func jsonRequest(
+        url: URL,
+        token: String,
+        body: [String: Any],
+        timeout: TimeInterval = 20
+    ) throws -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(requestUserAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    nonisolated static func fetchCodeAssistProject(
+        token: String,
+        session: URLSession = .shared
+    ) async -> CodeAssistLookupResult {
+        let metadataBody: [String: Any] = [
+            "metadata": [
+                "ideType": "ANTIGRAVITY",
+                "platform": "PLATFORM_UNSPECIFIED",
+                "pluginType": "GEMINI"
+            ]
+        ]
+
+        let candidates = [
+            prodCloudBaseURL + loadCodeAssistPath,
+            dailyCloudBaseURL + loadCodeAssistPath
+        ]
+
+        var lastResult: CodeAssistLookupResult?
+
+        for endpoint in candidates {
+            guard let url = URL(string: endpoint) else { continue }
+            let start = Date()
+            do {
+                let request = try jsonRequest(url: url, token: token, body: metadataBody, timeout: 15)
+                let (data, response) = try await session.data(for: request)
+                let elapsedMs = Date().timeIntervalSince(start) * 1000
+                guard let http = response as? HTTPURLResponse else {
+                    lastResult = CodeAssistLookupResult(
+                        projectID: nil, tierDisplayName: nil, endpointUsed: endpoint,
+                        httpStatusCode: nil, responseTimeMs: elapsedMs,
+                        rejectsClientForConsumerTier: false,
+                        errorDescription: "Non-HTTP response"
+                    )
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    lastResult = CodeAssistLookupResult(
+                        projectID: nil, tierDisplayName: nil, endpointUsed: endpoint,
+                        httpStatusCode: http.statusCode, responseTimeMs: elapsedMs,
+                        rejectsClientForConsumerTier: false,
+                        errorDescription: "HTTP \(http.statusCode)"
+                    )
+                    if http.statusCode == 401 {
+                        return lastResult!
+                    }
+                    continue
+                }
+                let decoded = try JSONDecoder().decode(AntigravityLoadCodeAssistResponse.self, from: data)
+                let result = CodeAssistLookupResult(
+                    projectID: decoded.projectID,
+                    tierDisplayName: decoded.tierDisplayName,
+                    endpointUsed: endpoint,
+                    httpStatusCode: http.statusCode,
+                    responseTimeMs: elapsedMs,
+                    rejectsClientForConsumerTier: decoded.rejectsClientForConsumerTier,
+                    errorDescription: nil
+                )
+                if result.projectID != nil {
+                    return result
+                }
+                lastResult = result
+            } catch {
+                let elapsedMs = Date().timeIntervalSince(start) * 1000
+                lastResult = CodeAssistLookupResult(
+                    projectID: nil, tierDisplayName: nil, endpointUsed: endpoint,
+                    httpStatusCode: nil, responseTimeMs: elapsedMs,
+                    rejectsClientForConsumerTier: false,
+                    errorDescription: error.localizedDescription
+                )
+            }
+        }
+
+        return lastResult ?? CodeAssistLookupResult(
+            projectID: nil, tierDisplayName: nil,
+            endpointUsed: prodCloudBaseURL + loadCodeAssistPath,
+            httpStatusCode: nil, responseTimeMs: 0,
+            rejectsClientForConsumerTier: false,
+            errorDescription: "loadCodeAssist unavailable"
+        )
+    }
+
+    nonisolated static func fetchQuotaSummaryEndpoint(
+        baseURL: String,
+        token: String,
+        projectID: String?,
+        session: URLSession = .shared
+    ) async throws -> (http: HTTPURLResponse, data: Data, responseTimeMs: Double) {
+        guard let url = URL(string: baseURL + quotaSummaryPath) else {
+            throw RemoteFetchError.invalidURL
+        }
+        var body: [String: Any] = [:]
+        if let projectID, !projectID.isEmpty {
+            body["project"] = projectID
+        }
+        let request = try jsonRequest(url: url, token: token, body: body, timeout: 20)
+        let start = Date()
+        let (data, response) = try await session.data(for: request)
+        let elapsedMs = Date().timeIntervalSince(start) * 1000
+        guard let http = response as? HTTPURLResponse else {
+            throw RemoteFetchError.networkError
+        }
+        return (http, data, elapsedMs)
+    }
+
+    nonisolated private static func fetchRemoteQuota(
+        token: String,
+        accountEmail: String?,
+        session: URLSession
+    ) async throws -> AntigravityUsageData {
+        // 1. 解析并按账号缓存 cloudaicompanionProject（失败不缓存）
+        var projectID = cachedProjectID(for: accountEmail)
+        if projectID == nil {
+            let assist = await fetchCodeAssistProject(token: token, session: session)
+            if let resolved = assist.projectID {
+                projectID = resolved
+                cacheProjectID(resolved, for: accountEmail)
+                remoteLogger.debug("Antigravity loadCodeAssist 解析 project 成功 endpoint=\(assist.endpointUsed, privacy: .public)")
+            } else {
+                remoteLogger.debug("Antigravity loadCodeAssist 未返回 project status=\(assist.httpStatusCode ?? -1) rejectsConsumer=\(assist.rejectsClientForConsumerTier)")
+            }
+        }
+
+        try Task.checkCancellation()
+
+        // 2. 首选 daily-cloudcode-pa/v1internal:retrieveUserQuotaSummary（携带 project 与完整 Hub UA）
+        var mergedUsage: AntigravityUsageData?
+        var primaryError: Error?
+
+        do {
+            let (http, data, _) = try await fetchQuotaSummaryEndpoint(
+                baseURL: dailyCloudBaseURL,
+                token: token,
+                projectID: projectID,
+                session: session
+            )
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw RemoteFetchError.unauthorized
+            }
+            if (200...299).contains(http.statusCode), !data.isEmpty {
+                let decoded = try JSONDecoder().decode(AntigravityQuotaResponse.self, from: data)
+                mergedUsage = decoded.toUsageData(accountEmail: accountEmail)
+            } else {
+                primaryError = RemoteFetchError.httpError(http.statusCode)
+            }
+        } catch let error as RemoteFetchError {
+            if case .unauthorized = error { throw error }
+            primaryError = error
+        } catch is CancellationError {
+            throw RemoteFetchError.cancelled
+        } catch {
+            primaryError = error
+        }
+
+        try Task.checkCancellation()
+
+        // 3. 若 daily 响应失败或缺失 Gemini 分组，用 cloudcode-pa 仅补全缺失分组/桶（绝不覆盖 daily 已有数值）
+        if mergedUsage == nil || mergedUsage?.hasGeminiQuota == false {
+            do {
+                let (http, data, _) = try await fetchQuotaSummaryEndpoint(
+                    baseURL: prodCloudBaseURL,
+                    token: token,
+                    projectID: projectID,
+                    session: session
+                )
+                if (http.statusCode == 401 || http.statusCode == 403) && mergedUsage == nil {
+                    throw RemoteFetchError.unauthorized
+                }
+                if (200...299).contains(http.statusCode), !data.isEmpty {
+                    let decoded = try JSONDecoder().decode(AntigravityQuotaResponse.self, from: data)
+                    let prodUsage = decoded.toUsageData(accountEmail: accountEmail)
+                    if let existing = mergedUsage {
+                        mergedUsage = existing.mergingMissingGroups(from: prodUsage)
+                    } else {
+                        mergedUsage = prodUsage
+                    }
+                }
+            } catch let error as RemoteFetchError {
+                if case .unauthorized = error { throw error }
+                remoteLogger.debug("Antigravity prod 摘要补全失败: \(String(describing: error), privacy: .public)")
+            } catch is CancellationError {
+                throw RemoteFetchError.cancelled
+            } catch {
+                remoteLogger.debug("Antigravity prod 摘要补全失败: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        try Task.checkCancellation()
+
+        // 4. 若仍缺失 Gemini 额度，回退至 CodexBar 的 fetchAvailableModels（+ retrieveUserQuota 真值校验）
+        if mergedUsage == nil || mergedUsage?.hasGeminiQuota == false {
+            if let modelFallback = await fetchRemoteModelQuotasFallback(
+                token: token,
+                accountEmail: accountEmail,
+                projectID: projectID,
+                session: session
+            ), modelFallback.hasAnyQuota {
+                if let existing = mergedUsage {
+                    mergedUsage = existing.mergingMissingGroups(from: modelFallback)
+                } else {
+                    mergedUsage = modelFallback
+                }
+            }
+        }
+
+        if let finalUsage = mergedUsage {
+            let groupNames = finalUsage.groups.map(\.displayName).joined(separator: ", ")
+            remoteLogger.info("Antigravity 云端配额解析完成 project=\(projectID != nil) groups=[\(groupNames, privacy: .public)] hasGemini=\(finalUsage.hasGeminiQuota) has3P=\(finalUsage.hasThirdPartyQuota)")
+            return finalUsage
+        }
+
+        throw primaryError ?? RemoteFetchError.networkError
+    }
+
+    nonisolated private static func fetchRemoteModelQuotasFallback(
+        token: String,
+        accountEmail: String?,
+        projectID: String?,
+        session: URLSession
+    ) async -> AntigravityUsageData? {
+        var body: [String: Any] = [:]
+        if let projectID, !projectID.isEmpty {
+            body["project"] = projectID
+        }
+
+        for baseURL in [dailyCloudBaseURL, prodCloudBaseURL] {
+            guard let modelsURL = URL(string: baseURL + fetchAvailableModelsPath) else { continue }
+            do {
+                let request = try jsonRequest(url: modelsURL, token: token, body: body, timeout: 15)
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      !data.isEmpty else {
+                    continue
+                }
+                let decoded = try JSONDecoder().decode(AntigravityFetchAvailableModelsResponse.self, from: data)
+                var entries = decoded.modelQuotaEntries()
+                guard !entries.isEmpty else { continue }
+
+                // CodexBar 规则：全部 100% 时用 retrieveUserQuota 校验，防止把未扣量 availability 当真实配额
+                if AntigravityModelQuotaMapper.shouldVerifyFullRemoteQuotas(entries) {
+                    guard let verified = await fetchVerifiedQuotaBuckets(
+                        baseURL: baseURL,
+                        token: token,
+                        projectID: projectID,
+                        session: session
+                    ), !verified.isEmpty else {
+                        remoteLogger.debug("Antigravity fetchAvailableModels 全 100% 且 retrieveUserQuota 未能证实，跳过该回退")
+                        continue
+                    }
+                    entries = AntigravityModelQuotaMapper.mergeVerifiedQuotas(
+                        modelQuotas: entries,
+                        verifiedQuotas: verified
+                    )
+                }
+
+                let usage = AntigravityModelQuotaMapper.usageData(from: entries, accountEmail: accountEmail)
+                if usage.hasAnyQuota {
+                    return usage
+                }
+            } catch {
+                remoteLogger.debug("Antigravity fetchAvailableModels 回退失败 base=\(baseURL, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        return nil
+    }
+
+    nonisolated private static func fetchVerifiedQuotaBuckets(
+        baseURL: String,
+        token: String,
+        projectID: String?,
+        session: URLSession
+    ) async -> [AntigravityModelQuotaEntry]? {
+        guard let quotaURL = URL(string: baseURL + retrieveUserQuotaPath) else { return nil }
+        var body: [String: Any] = [:]
+        if let projectID, !projectID.isEmpty {
+            body["project"] = projectID
+        }
+        do {
+            let request = try jsonRequest(url: quotaURL, token: token, body: body, timeout: 15)
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  !data.isEmpty else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(AntigravityRetrieveUserQuotaResponse.self, from: data)
+            return decoded.modelQuotaEntries()
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - Mock Data

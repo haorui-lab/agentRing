@@ -10,7 +10,6 @@ final class AntigravityDiagnosticRunner: DiagnosticRunner {
 
     let providerType: ProviderType = .antigravity
     private let settings = UserSettings.shared
-    private let cloudEndpoint = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 
     func run() async -> ProviderDiagnosticResult {
         guard settings.antigravityEnabled else {
@@ -26,15 +25,40 @@ final class AntigravityDiagnosticRunner: DiagnosticRunner {
             )
         }
 
+        var steps: [DiagnosticStep] = []
+
+        // Step 1: 本地 Antigravity language_server 探测（CodexBar 路线第一层）
+        let localStep = await runLocalProbeStep()
+        steps.append(localStep)
+
+        // Step 2: OAuth 凭证解析（显式诊断允许读取钥匙串）
         AntigravityAPIService.invalidateCredentialsCache()
-        guard let token = await resolveTokenOffMainThread() else {
+        let token = await resolveTokenOffMainThread()
+
+        guard let token else {
+            if localStep.success {
+                return ProviderDiagnosticResult(
+                    providerType: .antigravity,
+                    credentials: [
+                        "Local Language Server": "Connected",
+                        "OAuth Token": "Not found (using local probe)",
+                        "Monitoring": "Enabled"
+                    ],
+                    steps: steps,
+                    success: true,
+                    errorType: nil,
+                    diagnosis: DiagnosticMessage.diagnosisAntigravitySuccess,
+                    suggestions: [DiagnosticMessage.suggestionSuccess],
+                    confidence: .high
+                )
+            }
             return ProviderDiagnosticResult(
                 providerType: .antigravity,
                 credentials: [
                     "Keychain (gemini/antigravity)": "Not found",
                     "File (~/.gemini/oauth_creds.json)": "Not found or expired"
                 ],
-                steps: [],
+                steps: steps,
                 success: false,
                 errorType: .invalidCredentials,
                 diagnosis: DiagnosticMessage.diagnosisAntigravityNoCredentials,
@@ -46,25 +70,109 @@ final class AntigravityDiagnosticRunner: DiagnosticRunner {
             )
         }
 
+        let session = URLSession(configuration: .ephemeral)
+
+        // Step 3: loadCodeAssist 解析 projectId
+        let assistResult = await runCodeAssistOffMainThread(token: token, session: session)
+        let assistStep = makeCodeAssistStep(from: assistResult)
+        steps.append(assistStep)
+
+        // Step 4: retrieveUserQuotaSummary（携带 project 与完整 Hub UA，缺 Gemini 时探测 prod 补全）
+        let quotaStep = await runQuotaStep(
+            token: token,
+            projectID: assistResult.projectID,
+            session: session
+        )
+        steps.append(quotaStep)
+
         let credentials: [String: String] = [
             "Access Token": SensitiveDataRedactor.redactAccessToken(token),
+            "User-Agent": AntigravityAPIService.requestUserAgent,
+            "Code Assist Project": assistResult.projectID != nil ? "Resolved" : "Missing",
+            "App Sandbox": AntigravityLocalProbe.isRunningInAppSandbox ? "Enabled" : "Disabled",
             "Monitoring": settings.antigravityEnabled ? "Enabled" : "Disabled"
         ]
 
-        let quotaStep = await runQuotaStep(token: token)
-        let success = quotaStep.success
-        let (diagnosis, suggestions, confidence) = diagnose(step: quotaStep)
+        let success = localStep.success || quotaStep.success
+        let (diagnosis, suggestions, confidence) = diagnose(step: quotaStep, localSucceeded: localStep.success)
 
         return ProviderDiagnosticResult(
             providerType: .antigravity,
             credentials: credentials,
-            steps: [quotaStep],
+            steps: steps,
             success: success,
             errorType: success ? nil : (quotaStep.errorType ?? .unknown),
             diagnosis: diagnosis,
             suggestions: suggestions,
             confidence: confidence
         )
+    }
+
+    private func runLocalProbeStep() async -> DiagnosticStep {
+        let stepName = "Local Language Server"
+        let start = Date()
+        do {
+            let result = try await Task.detached(priority: .userInitiated) {
+                try await AntigravityLocalProbe.fetch(expectedAccountEmail: nil, timeout: 3.0)
+            }.value
+            let elapsedMs = Date().timeIntervalSince(start) * 1000
+            let preview = formatUsagePreview(prefix: "Local \(result.sourceKind.rawValue)", usage: result.usageData)
+            return DiagnosticStep(
+                name: stepName,
+                success: true,
+                httpStatusCode: 200,
+                responseTime: elapsedMs,
+                responseType: .json,
+                errorType: nil,
+                errorDescription: nil,
+                responseHeaders: ["endpoint": result.endpointDescription],
+                responseBodyPreview: preview,
+                cloudflareChallenge: false,
+                cfMitigated: false,
+                notes: "Process kind: \(result.processKind.rawValue)"
+            )
+        } catch let error as AntigravityLocalProbeError {
+            let elapsedMs = Date().timeIntervalSince(start) * 1000
+            let note: String
+            switch error {
+            case .sandboxRestricted:
+                note = "App Sandbox blocks cross-process inspection; falling back to remote OAuth."
+            case .notRunning:
+                note = "Antigravity app is not running locally; falling back to remote OAuth."
+            default:
+                note = "Local probe skipped; falling back to remote OAuth."
+            }
+            return DiagnosticStep(
+                name: stepName,
+                success: false,
+                httpStatusCode: nil,
+                responseTime: elapsedMs,
+                responseType: .unknown,
+                errorType: nil,
+                errorDescription: error.localizedDescription,
+                responseHeaders: [:],
+                responseBodyPreview: nil,
+                cloudflareChallenge: false,
+                cfMitigated: false,
+                notes: note
+            )
+        } catch {
+            let elapsedMs = Date().timeIntervalSince(start) * 1000
+            return DiagnosticStep(
+                name: stepName,
+                success: false,
+                httpStatusCode: nil,
+                responseTime: elapsedMs,
+                responseType: .unknown,
+                errorType: .networkError,
+                errorDescription: error.localizedDescription,
+                responseHeaders: [:],
+                responseBodyPreview: nil,
+                cloudflareChallenge: false,
+                cfMitigated: false,
+                notes: "Local probe failed; falling back to remote OAuth."
+            )
+        }
     }
 
     private func resolveTokenOffMainThread() async -> String? {
@@ -75,44 +183,61 @@ final class AntigravityDiagnosticRunner: DiagnosticRunner {
         }
     }
 
-    private func runQuotaStep(token: String) async -> DiagnosticStep {
-        let stepName = "Quota Summary API"
-        guard let url = URL(string: cloudEndpoint) else {
-            return DiagnosticStep(
-                name: stepName, success: false,
-                httpStatusCode: nil, responseTime: 0,
-                responseType: .unknown, errorType: .networkError,
-                errorDescription: "Invalid quota endpoint URL",
-                responseHeaders: [:], responseBodyPreview: nil,
-                cloudflareChallenge: false, cfMitigated: false, notes: nil
-            )
+    private func runCodeAssistOffMainThread(
+        token: String,
+        session: URLSession
+    ) async -> AntigravityAPIService.CodeAssistLookupResult {
+        await Task.detached(priority: .userInitiated) {
+            await AntigravityAPIService.fetchCodeAssistProject(token: token, session: session)
+        }.value
+    }
+
+    private func makeCodeAssistStep(from result: AntigravityAPIService.CodeAssistLookupResult) -> DiagnosticStep {
+        let stepName = "Code Assist Project (loadCodeAssist)"
+        let resolved = result.projectID != nil
+        var parts: [String] = [
+            "project=\(resolved ? "resolved" : "missing")"
+        ]
+        if let tier = result.tierDisplayName {
+            parts.append("tier=\(tier)")
         }
+        if result.rejectsClientForConsumerTier {
+            parts.append("consumerTierRejected=true")
+        }
+        return DiagnosticStep(
+            name: stepName,
+            success: resolved,
+            httpStatusCode: result.httpStatusCode,
+            responseTime: result.responseTimeMs,
+            responseType: result.httpStatusCode != nil ? .json : .unknown,
+            errorType: resolved ? nil : (result.httpStatusCode == 401 ? .accessTokenExpired : nil),
+            errorDescription: resolved ? nil : result.errorDescription,
+            responseHeaders: ["endpoint": result.endpointUsed],
+            responseBodyPreview: parts.joined(separator: ", "),
+            cloudflareChallenge: false,
+            cfMitigated: false,
+            notes: result.rejectsClientForConsumerTier
+                ? "OAuth client rejected for consumer tier (GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT)"
+                : (resolved ? nil : "Proceeding with empty project payload")
+        )
+    }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 20
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(AntigravityAPIService.requestUserAgent, forHTTPHeaderField: "User-Agent")
-        request.httpBody = "{}".data(using: .utf8)
-
-        let startTime = Date()
-        let session = URLSession(configuration: .ephemeral)
+    private func runQuotaStep(
+        token: String,
+        projectID: String?,
+        session: URLSession
+    ) async -> DiagnosticStep {
+        let stepName = "Quota Summary API"
 
         do {
-            let (data, response) = try await session.data(for: request)
-            let responseTime = Date().timeIntervalSince(startTime) * 1000
-            guard let http = response as? HTTPURLResponse else {
-                return DiagnosticStep(
-                    name: stepName, success: false,
-                    httpStatusCode: nil, responseTime: responseTime,
-                    responseType: .unknown, errorType: .unknown,
-                    errorDescription: "Unknown response format",
-                    responseHeaders: [:],
-                    responseBodyPreview: String(data: data, encoding: .utf8).map { String($0.prefix(500)) },
-                    cloudflareChallenge: false, cfMitigated: false, notes: nil
+            let (http, data, responseTime) = try await Task.detached(priority: .userInitiated) {
+                try await AntigravityAPIService.fetchQuotaSummaryEndpoint(
+                    baseURL: AntigravityAPIService.dailyCloudBaseURL,
+                    token: token,
+                    projectID: projectID,
+                    session: session
                 )
-            }
+            }.value
 
             let headers = extractSafeHeaders(from: http)
             if http.statusCode == 401 || http.statusCode == 403 {
@@ -141,20 +266,44 @@ final class AntigravityDiagnosticRunner: DiagnosticRunner {
 
             do {
                 let decoded = try JSONDecoder().decode(AntigravityQuotaResponse.self, from: data)
-                let usage = decoded.toUsageData()
-                let groupCount = usage.groups.count
-                let gemini5hPct = usage.geminiPrimary.map { String(format: "%.1f%%", $0.percentage) } ?? "n/a"
-                let geminiWkPct = usage.geminiSecondary.map { String(format: "%.1f%%", $0.percentage) } ?? "n/a"
-                let tp5hPct = usage.thirdPartyPrimary.map { String(format: "%.1f%%", $0.percentage) } ?? "n/a"
-                let tpWkPct = usage.thirdPartySecondary.map { String(format: "%.1f%%", $0.percentage) } ?? "n/a"
+                var usage = decoded.toUsageData()
+                var notes: [String] = []
+                if projectID != nil {
+                    notes.append("Sent project from loadCodeAssist")
+                }
+
+                // 若 daily 缺 Gemini，诊断里同步验证 prod 补全是否可用
+                if !usage.hasGeminiQuota {
+                    if let prodPair = try? await Task.detached(priority: .userInitiated) {
+                        try await AntigravityAPIService.fetchQuotaSummaryEndpoint(
+                            baseURL: AntigravityAPIService.prodCloudBaseURL,
+                            token: token,
+                            projectID: projectID,
+                            session: session
+                        )
+                    }.value,
+                       (200..<300).contains(prodPair.http.statusCode),
+                       let prodDecoded = try? JSONDecoder().decode(AntigravityQuotaResponse.self, from: prodPair.data) {
+                        let prodUsage = prodDecoded.toUsageData()
+                        usage = usage.mergingMissingGroups(from: prodUsage)
+                        if prodUsage.hasGeminiQuota {
+                            notes.append("Filled missing Gemini group from cloudcode-pa fallback")
+                        }
+                    }
+                }
+
+                if usage.groups.isEmpty {
+                    notes.append("Response parsed but contained no usable groups")
+                }
+
                 return DiagnosticStep(
                     name: stepName, success: true,
                     httpStatusCode: http.statusCode, responseTime: responseTime,
                     responseType: .json, errorType: nil, errorDescription: nil,
                     responseHeaders: headers,
-                    responseBodyPreview: "Quota OK — groups=\(groupCount), gemini=\(gemini5hPct)/\(geminiWkPct), thirdParty=\(tp5hPct)/\(tpWkPct)",
+                    responseBodyPreview: formatUsagePreview(prefix: "Quota OK", usage: usage),
                     cloudflareChallenge: false, cfMitigated: false,
-                    notes: groupCount == 0 ? "Response parsed but contained no groups" : nil
+                    notes: notes.isEmpty ? nil : notes.joined(separator: "; ")
                 )
             } catch {
                 return DiagnosticStep(
@@ -168,10 +317,9 @@ final class AntigravityDiagnosticRunner: DiagnosticRunner {
                 )
             }
         } catch {
-            let responseTime = Date().timeIntervalSince(startTime) * 1000
             return DiagnosticStep(
                 name: stepName, success: false,
-                httpStatusCode: nil, responseTime: responseTime,
+                httpStatusCode: nil, responseTime: 0,
                 responseType: .unknown, errorType: .networkError,
                 errorDescription: error.localizedDescription,
                 responseHeaders: [:], responseBodyPreview: nil,
@@ -180,8 +328,20 @@ final class AntigravityDiagnosticRunner: DiagnosticRunner {
         }
     }
 
-    private func diagnose(step: DiagnosticStep) -> (String, [String], ProviderDiagnosticResult.ConfidenceLevel) {
-        if step.success {
+    private func formatUsagePreview(prefix: String, usage: AntigravityUsageData) -> String {
+        let groupNames = usage.groups.map(\.displayName).joined(separator: ", ")
+        let gemini5hPct = usage.geminiPrimary.map { String(format: "%.1f%%", $0.percentage) } ?? "n/a"
+        let geminiWkPct = usage.geminiSecondary.map { String(format: "%.1f%%", $0.percentage) } ?? "n/a"
+        let tp5hPct = usage.thirdPartyPrimary.map { String(format: "%.1f%%", $0.percentage) } ?? "n/a"
+        let tpWkPct = usage.thirdPartySecondary.map { String(format: "%.1f%%", $0.percentage) } ?? "n/a"
+        return "\(prefix) — groups=[\(groupNames)] (\(usage.groups.count)), gemini=\(gemini5hPct)/\(geminiWkPct), thirdParty=\(tp5hPct)/\(tpWkPct)"
+    }
+
+    private func diagnose(
+        step: DiagnosticStep,
+        localSucceeded: Bool
+    ) -> (String, [String], ProviderDiagnosticResult.ConfidenceLevel) {
+        if localSucceeded || step.success {
             return (DiagnosticMessage.diagnosisAntigravitySuccess, [DiagnosticMessage.suggestionSuccess], .high)
         }
         switch step.errorType {
