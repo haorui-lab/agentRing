@@ -21,6 +21,7 @@ EOF
 
 swiftc -swift-version 5 \
     AgentRing/Models/AntigravityUsageData.swift \
+    AgentRing/Services/AntigravityLocalProbe.swift \
     "$STUB" \
     Tests/AntigravityAccountIdentityChecks.swift \
     Tests/AntigravityQuotaMapperChecks.swift \

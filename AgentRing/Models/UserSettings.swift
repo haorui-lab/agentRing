@@ -829,9 +829,21 @@ final class UserSettings: ObservableObject {
             active.insert(.cursor)
         }
         if hasValidAntigravityCredentials || antigravityUsageData != nil {
-            active.insert(.antigravity)
-            if antigravityUsageData?.thirdPartyPrimary != nil || antigravityUsageData?.thirdPartySecondary != nil || antigravityEnabled {
-                active.insert(.antigravityThird)
+            if let antigravityUsageData {
+                if antigravityUsageData.hasGeminiQuota {
+                    active.insert(.antigravity)
+                }
+                if antigravityUsageData.hasThirdPartyQuota {
+                    active.insert(.antigravityThird)
+                }
+                if !antigravityUsageData.hasGeminiQuota && !antigravityUsageData.hasThirdPartyQuota {
+                    active.insert(.antigravity)
+                }
+            } else {
+                active.insert(.antigravity)
+                if antigravityEnabled {
+                    active.insert(.antigravityThird)
+                }
             }
         }
         return providerOrder.filter { active.contains($0) }
