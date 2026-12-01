@@ -274,14 +274,15 @@ final class AntigravityDiagnosticRunner: DiagnosticRunner {
 
                 // 若 daily 缺 Gemini，诊断里同步验证 prod 补全是否可用
                 if !usage.hasGeminiQuota {
-                    if let prodPair = try? await Task.detached(priority: .userInitiated) {
+                    let prodPair = try? await Task.detached(priority: .userInitiated) {
                         try await AntigravityAPIService.fetchQuotaSummaryEndpoint(
                             baseURL: AntigravityAPIService.prodCloudBaseURL,
                             token: token,
                             projectID: projectID,
                             session: session
                         )
-                    }.value,
+                    }.value
+                    if let prodPair,
                        (200..<300).contains(prodPair.http.statusCode),
                        let prodDecoded = try? JSONDecoder().decode(AntigravityQuotaResponse.self, from: prodPair.data) {
                         let prodUsage = prodDecoded.toUsageData()
